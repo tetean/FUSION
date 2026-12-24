@@ -1,593 +1,482 @@
-import torch
-import numpy as np
-import os, sys
-import yaml
-import pickle
-import time
-import json
-import scipy.optimize as optimize
-from sklearn.neighbors import NearestNeighbors
-from sklearn.manifold import TSNE
-from sklearn.cluster import KMeans
-from sklearn.metrics.pairwise import pairwise_distances
-import matplotlib.pyplot as plt
-from models import ALIGNN
-from models.alignn import Graph, load_alignn_data
-from jarvis.core.atoms import Atoms
-import pandas as pd
-from tqdm import tqdm
-import random
-from dscribe.descriptors import SOAP
-from ase.io import read
-from ase import Atoms as ASEAtoms
-from ase.data import chemical_symbols
-import spglib
-from pathlib import Path
-import warnings
-from sklearn.model_selection import train_test_split
-from datetime import datetime
-from utils import timer_and_log
-from EpsilonSearcher import EpsilonSearcher
+"""FUSION pruning for the public ALIGNN implementation.
 
-warnings.filterwarnings('ignore')
+Drop this file into the repository root.  With the new proxy checkpoint:
+    python FUSION.py --data-path ./data
+
+The checkpoint owns the train/val/test manifest. Public IDs in splits and
+run(indices=...) are CIF IDs. Arrays and masks are in structure_ids order,
+which contains TRAINING IDs only. Validation and test are never pruned.
+"""
+import argparse
+import copy
+import csv
+from datetime import datetime
+from decimal import Decimal
+import hashlib
+import json
+import os
+from pathlib import Path
+import pickle
+import tempfile
+
+import dgl
+import numpy as np
+from sklearn.model_selection import train_test_split
+import torch
+from tqdm import tqdm
+import yaml
+
+from models.alignn import ALIGNN, Graph
+
+SPLITS = ("train", "val", "test")
+DEFAULT_CHECKPOINT = "surrogate/perovskites/ALIGNN/example.pth.tar"
 
 
 def ts():
-    """Return current timestamp string in %Y%m%d-%H%M%S format."""
     return datetime.now().strftime("%Y%m%d-%H%M%S")
 
 
+def _int_id(value):
+    """The public ALIGNN loader consumes numeric CIF IDs, never row offsets."""
+    if isinstance(value, (bool, np.bool_)) or not (
+        isinstance(value, (int, np.integer)) or
+        (isinstance(value, str) and value.strip().isdecimal())
+    ):
+        raise ValueError(f"Invalid numeric CIF ID: {value!r}")
+    value = int(value)
+    if value < 0:
+        raise ValueError("CIF IDs must be nonnegative")
+    return value
+
+
+def _checked_splits(splits, ids):
+    if not isinstance(splits, dict) or any(k not in splits for k in SPLITS):
+        raise ValueError("Expected train/val/test CIF IDs in checkpoint['splits']. "
+                         "Retrain the surrogate for this partition. Legacy weights are unsafe.")
+    result = {}
+    seen = set()
+    for k in SPLITS:
+        if not isinstance(splits[k], (list, tuple, np.ndarray)):
+            raise ValueError(f"Expected an ID list for {k}")
+        values = [_int_id(i) for i in splits[k]]
+        group = set(values)
+        if not values or len(group) != len(values) or seen.intersection(group):
+            raise ValueError(f"Empty, duplicate or overlapping CIF IDs in {k}")
+        seen.update(group)
+        result[k] = values
+    if seen != set(ids):
+        raise ValueError("Split IDs do not cover exactly the dataset's CIF IDs")
+    return result
+
+
+def _random_split(ids, test_size, val_size, random_state):
+    if not (0 < test_size < 1 and 0 < val_size < 1 - test_size):
+        raise ValueError("test_size and val_size must be positive fractions summing to < 1")
+    pool, test = train_test_split(sorted(ids), test_size=test_size, random_state=random_state)
+    train, val = train_test_split(pool, test_size=val_size / (1-test_size),
+                                  random_state=random_state)
+    return dict(train=train, val=val, test=test)
+
+
+def _sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _key(*parts):
+    raw = json.dumps(parts, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def load_splits_from_json_files(train_file, val_file, test_file, model_key="0"):
+    """Read a complete, unpruned reference split using the public JSON layout."""
+    result = {}
+    for name, path in zip(SPLITS, (train_file, val_file, test_file)):
+        with open(path, encoding="utf-8") as f:
+            result[name] = json.load(f)[str(model_key)]
+    return result
+
+
 class FUSION:
-    """
-    FUSION: Materials-Aware Pruning Strategy for identifying redundant crystal structures
-    in materials datasets while preserving model performance using dynamic value functions and
-    combinatorial optimization techniques.
+    def __init__(self, config_path, checkpoint_path, data_path, task, epsilon=0.1,
+                 gamma=0.1, Lambda=1, cache_dir="./fusion_cache", *,
+                 random_state=None, test_size=None, val_size=None, predefined_splits=None,
+                 device=None):
+        self.config_path, self.checkpoint_path = str(config_path), str(checkpoint_path)
+        self.data_path, self.task = str(data_path), str(task)
+        self.epsilon, self.gamma, self.Lambda = float(epsilon), float(gamma), float(Lambda)
+        self.cache_dir = Path(cache_dir)
+        with open(config_path, encoding="utf-8") as f:
+            config = yaml.safe_load(f)["Models"]["ALIGNN"]
+        self.config = {"Models": config}
+        if str(config.get("evidential")).lower() != "true":
+            raise ValueError("ALIGNN must have an evidential regression head")
 
-    FUSION combines:
-    - Dynamic value functions that consider sample relationships
-    - Multi-objective optimization (quality, diversity, coverage)
-    - Adaptive optimization strategies (beam search, enhanced SA)
-    - Context-aware sample selection
-    """
+        # Read the ID column only. CIFs can also be used without a label CSV.
+        root = Path(self.data_path) / self.task
+        tokens = {}
+        table = root / "targets.csv"
+        if table.is_file():
+            with table.open(encoding="utf-8-sig", newline="") as f:
+                for row in csv.reader(f):
+                    if not row:
+                        continue
+                    i = _int_id(row[0])
+                    if i in tokens:
+                        raise ValueError(f"Duplicate CIF ID {i} in targets.csv")
+                    tokens[i] = row[0].strip()
+        else:
+            for path in root.glob("*.cif"):
+                token = path.stem
+                i = _int_id(token.removeprefix("JVASP-"))
+                if i in tokens:
+                    raise ValueError(f"Ambiguous CIF ID {i}")
+                tokens[i] = token
+        if not tokens:
+            raise FileNotFoundError(f"No CIF IDs found in {root}")
+        self._ids = sorted(tokens)
+        self.checkpoint_sha256 = _sha256(checkpoint_path)
+        ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+        if self.checkpoint_sha256 != _sha256(checkpoint_path):
+            raise RuntimeError("Checkpoint changed during loading. Retry with a stable copy.")
+        self.splits = _checked_splits(ckpt.get("splits"), self._ids)
+        if ckpt.get("normalizer_fit") != "train":
+            raise ValueError("Checkpoint must record normalizer_fit='train'. Retrain the proxy.")
+        if ckpt.get("args", {}).get("task", self.task) != self.task:
+            raise ValueError("Surrogate checkpoint task mismatch")
+        trained = ckpt.get("config", {})
+        for key in ("model_setting", "max_neighbors", "cutoff", "cutoff_extra", "use_canonize"):
+            if key in trained and trained[key] != config[key]:
+                raise ValueError(f"Checkpoint and config differ on {key}")
+        self.split_config = ckpt.get("split_config", {})
+        self.random_state = self.split_config.get("random_state", ckpt.get("args", {}).get("seed", 0))
+        if predefined_splits is not None:
+            self._require_same_split(predefined_splits)
+        self._check_request(random_state, test_size, val_size)
 
-    def __init__(self, config_path, checkpoint_path, data_path, task, epsilon=0.1, gamma=0.1, Lambda=1, cache_dir="./fusion_cache"):
-        """
-        Initialize the FUSION pruner.
-
-        Args:
-            config_path (str): Path to the model configuration file
-            checkpoint_path (str): Path to the model checkpoint
-            data_path (str): Path to the dataset
-            task (str): Task name (e.g., "dielectric", "formation_energy")
-            epsilon (float): Threshold for uncertainty influence
-            gamma (float): Hyperparameter controlling the influence of structural similarity
-            Lambda (float): Hyperparameter for uncertainty computation
-            cache_dir (str): Directory to store cached results
-        """
-        self.config_path = config_path
-        self.checkpoint_path = checkpoint_path
-        self.data_path = data_path
-        self.task = task
-        self.epsilon = epsilon
-        self.gamma = gamma
-        self.cache_dir = cache_dir
-        self.Lambda = Lambda
-
-        os.makedirs(cache_dir, exist_ok=True)
-
-        self.uncertainties_cache = os.path.join(cache_dir, f"{task}_uncertainties.pkl")
-        self.soap_cache          = os.path.join(cache_dir, f"{task}_soap_features.pkl")
-        self.influence_cache     = os.path.join(cache_dir, f"{task}_influence_scores.pkl")
-        self.structures_cache    = os.path.join(cache_dir, f"{task}_structures.pkl")
-        self.structure_paths_cache = os.path.join(cache_dir, f"{task}_structure_paths.pkl")
-
-        with open(config_path, "r") as ymlfile:
-            self.config = yaml.load(ymlfile, Loader=yaml.FullLoader)
-
-        self.config["Models"] = self.config["Models"].get("ALIGNN")
-
-        self.model = ALIGNN(evidential=self.config["Models"]["evidential"],
-                            **(self.config["Models"]["model_setting"]))
-
-        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-        checkpoint = torch.load(checkpoint_path, map_location=device)
-        self.model.load_state_dict(checkpoint['state_dict'])
-        self.model.to(device)
-        self.model.eval()
-        self.device = device
-
-        self.data_loader = load_alignn_data(data_path, task, self.config["Models"])
-
-        self.structures      = []
-        self.uncertainties   = []
-        self.targets         = []
-        self.structure_ids   = []
+        self.structure_ids = self.splits["train"].copy()
+        self._position = {i: pos for pos, i in enumerate(self.structure_ids)}
         self.structure_paths = []
-        self.soap_features   = None
-        self.influence_scores = None
-        self.pruning_mask    = None
+        content = hashlib.sha256()
+        for i in self.structure_ids:
+            path = root / (tokens[i] + ".cif")
+            if not path.is_file():
+                path = root / f"JVASP-{i}.cif"
+            if not path.is_file():
+                raise FileNotFoundError(f"Missing training CIF for ID {i} under {root}")
+            self.structure_paths.append(str(path))
+            content.update(hashlib.sha256(path.read_bytes()).digest())
 
-        # SOAP descriptor configuration.
-        # NOTE: 'species' is intentionally absent here; it is supplied as the
-        # global vocabulary argument to calculate_geometric_fingerprint() so
-        # that every fingerprint is computed against the same species set and
-        # therefore has a consistent, comparable dimension.
-        self.soap_params = {
-            'r_cut': 5.0,
-            'n_max': 8,
-            'l_max': 6,
-            'sigma': 0.5,
-            'periodic': True,
-            'average': 'off',
-            'sparse': False,
-        }
-
+        self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        self.model = ALIGNN(evidential="True", **config["model_setting"])
+        self.model.load_state_dict(ckpt["state_dict"], strict=True)
+        self.model.to(self.device)
+        self.model.eval()
+        self.soap_params = dict(r_cut=5.0, n_max=8, l_max=6, sigma=0.5,
+                                periodic=True, average="off", sparse=False)
         self.symprec = 1e-5
+        self.uncertainties = self.soap_features = self.influence_scores = None
+        self.targets = None  # No labels enter the pruning pipeline.
+        self.pruning_mask = self.distance_matrix = None
+        self.value_cache = {}
+        self._unc_key = self._soap_key = self._score_key = None
+        self._base = _key("fusion-train-v3", self.task, self.splits, content.hexdigest(),
+                          self.checkpoint_sha256, config)
+        self.cache_dir = self.cache_dir / self._base
+        self.cache_dir.mkdir(exist_ok=True, parents=True)
+        self.output_dir = None
 
-        self.distance_matrix     = None
-        self.neighbor_distances  = None
-        self.neighbor_indices    = None
-        self.diversity_scores    = None
-        self.influence_clusters  = None
-        self.value_cache         = {}
+    def _require_same_split(self, requested):
+        candidate = _checked_splits(requested, self._ids)
+        if any(set(candidate[k]) != set(self.splits[k]) for k in SPLITS):
+            raise ValueError("Split differs from the training manifest. Use the surrogate "
+                             "trained for this fold or omit the split arguments.")
 
-    # ------------------------------------------------------------------
-    # Cache helpers
-    # ------------------------------------------------------------------
+    def _check_request(self, random_state, test_size, val_size):
+        if random_state is None and test_size is None and val_size is None:
+            return
+        seed = self.random_state if random_state is None else random_state
+        t = self.split_config.get("test_size", .15) if test_size is None else test_size
+        v = self.split_config.get("val_size", .15) if val_size is None else val_size
+        self._require_same_split(_random_split(self._ids, t, v, seed))
 
-    def _load_from_cache(self, cache_path):
-        """Load data from cache if it exists."""
-        if os.path.exists(cache_path):
-            print(f"[{ts()}] Loading cached data from {cache_path}")
-            with open(cache_path, 'rb') as f:
-                return pickle.load(f)
-        return None
+    @staticmethod
+    def _load_from_cache(path):
+        # Only use a private cache directory, never untrusted pickle files.
+        if not path.is_file():
+            return None
+        with path.open("rb") as stream:
+            return pickle.load(stream)
 
-    def _save_to_cache(self, data, cache_path):
-        """Save data to cache."""
-        print(f"[{ts()}] Saving data to cache: {cache_path}")
-        with open(cache_path, 'wb') as f:
-            pickle.dump(data, f)
+    @staticmethod
+    def _save_to_cache(data, path):
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+            temporary = Path(f.name)
+            try:
+                pickle.dump(data, f, protocol=pickle.HIGHEST_PROTOCOL)
+            except BaseException:
+                temporary.unlink(missing_ok=True)
+                raise
+        os.replace(temporary, path)
 
-    # ------------------------------------------------------------------
-    # Uncertainty computation
-    # ------------------------------------------------------------------
+    @property
+    def soap_cache(self):
+        return self.cache_dir / ("soap_" + _key(self.soap_params, self.symprec) + ".pkl")
+
+    def _graph(self, path):
+        """Match the native JARVIS parser used to train the perovskites proxy."""
+        from jarvis.core.atoms import Atoms
+        if self.task == "perovskites":
+            atoms = Atoms.from_cif(str(path), use_cif2cell=False)
+        else:
+            from ase.io import read
+            cell = read(str(path), format="cif")
+            atoms = Atoms(lattice_mat=cell.cell.array, coords=cell.get_scaled_positions(),
+                          elements=cell.get_chemical_symbols(), cartesian=False)
+        cfg = self.config["Models"]
+        return Graph.atom_dgl_multigraph(
+            atoms, id=Path(path).stem, cutoff=cfg["cutoff"], cutoff_extra=cfg["cutoff_extra"],
+            atom_features="atomic_number", max_neighbors=cfg["max_neighbors"],
+            compute_line_graph=True, use_canonize=cfg["use_canonize"], neighbor_strategy="k-nearest")
+
+    def _invalidate_scores(self):
+        self.influence_scores = self.pruning_mask = self.distance_matrix = None
+        self._score_key = None
+        self.value_cache.clear()
 
     def compute_uncertainties(self, force_recompute=False):
-        """
-        Compute uncertainties for all structures using deep evidential regression.
-        Also extract CIF file paths from the dataset.
-
-        Args:
-            force_recompute (bool): Force recomputation even if cache exists
-        """
-        if not force_recompute:
-            cached_data = self._load_from_cache(self.uncertainties_cache)
-            if cached_data is not None:
-                self.uncertainties   = cached_data['uncertainties']
-                self.targets         = cached_data['targets']
-                self.structure_ids   = cached_data['structure_ids']
-                self.structures      = cached_data['structures']
-                self.structure_paths = cached_data.get('structure_paths', [])
-                print(f"[{ts()}] Loaded {len(self.uncertainties)} uncertainties from cache")
-                print(f"[{ts()}] Uncertainties shape: {self.uncertainties.shape}")
-                return
-
-        print(f"[{ts()}] Computing uncertainties for all structures...")
-        uncertainties_list    = []
-        targets_list          = []
-        structure_ids_list    = []
-        structures_list       = []
-        structure_paths_list  = []
-
-        with torch.no_grad():
-            for i, data in enumerate(tqdm(self.data_loader, desc="Computing uncertainties")):
-                input_data = data[0]
-                target     = data[1]
-
-                if len(data) > 2:
-                    structure_info = data[2]
-                    if isinstance(structure_info, dict):
-                        structure_id   = structure_info.get('jid', f"structure_{i}")
-                        structure_path = structure_info.get('cif_path', '')
-                    elif isinstance(structure_info, (list, tuple)):
-                        structure_id   = structure_info[0] if len(structure_info) > 0 else f"structure_{i}"
-                        structure_path = structure_info[1] if len(structure_info) > 1 else ''
-                    else:
-                        structure_id   = str(structure_info)
-                        structure_path = ''
-                else:
-                    structure_id   = f"structure_{i}"
-                    structure_path = ''
-
-                input_var = [input_data[0].to(self.device), input_data[1].to(self.device)]
-                output    = self.model(input_var)
-
-                if isinstance(output, (list, tuple)) and len(output) >= 4:
-                    mu    = output[0].cpu().numpy().flatten()
-                    v     = output[1].cpu().numpy().flatten()
-                    alpha = output[2].cpu().numpy().flatten() + 1.0
-                    beta  = output[3].cpu().numpy().flatten()
-
-                    aleatoric_uncertainty = beta / (alpha - 1)
-
-                    if isinstance(aleatoric_uncertainty, np.ndarray):
-                        aleatoric_uncertainty = torch.from_numpy(aleatoric_uncertainty).float()
-                    if isinstance(v, np.ndarray):
-                        v = torch.from_numpy(v).float()
-
-                    total_uncertainty = torch.sigmoid(aleatoric_uncertainty * (-1 + self.Lambda * 1 / v))
-                    total_uncertainty = total_uncertainty.detach().cpu().numpy()
-                elif hasattr(output, 'shape') and len(output.shape) > 1:
-                    total_uncertainty = np.ones(output.shape[0]) * 0.1
-                else:
-                    total_uncertainty = np.array([0.1])
-
-                if total_uncertainty.size > 1:
-                    total_uncertainty = total_uncertainty[0]
-
-                target_np = target.cpu().numpy().flatten()
-                if target_np.size > 1:
-                    target_np = target_np[0]
-
-                uncertainties_list.append(total_uncertainty)
-                targets_list.append(target_np)
-                structure_ids_list.append(structure_id)
-                structures_list.append(input_data)
-                structure_paths_list.append(structure_path)
-
-        self.uncertainties   = np.array(uncertainties_list).flatten()
-        self.targets         = np.array(targets_list).flatten()
-        self.structure_ids   = structure_ids_list
-        self.structures      = structures_list
-        self.structure_paths = structure_paths_list
-
-        cache_data = {
-            'uncertainties':   self.uncertainties,
-            'targets':         self.targets,
-            'structure_ids':   self.structure_ids,
-            'structures':      self.structures,
-            'structure_paths': self.structure_paths,
-        }
-        self._save_to_cache(cache_data, self.uncertainties_cache)
-
-        print(f"[{ts()}] Computed uncertainties for {len(self.uncertainties)} structures")
-        print(f"[{ts()}] Uncertainties shape: {self.uncertainties.shape}")
-        print(f"[{ts()}] Targets shape: {self.targets.shape}")
-
-    # ------------------------------------------------------------------
-    # Symmetry-aware SOAP fingerprint
-    # ------------------------------------------------------------------
-
-    def identify_equivalent_sites(self, structure, symprec=1e-5):
-        """
-        Identify equivalent sites in a crystal structure using spglib.
-
-        Args:
-            structure: ASE Atoms object
-            symprec: Symmetry search precision
-
-        Returns:
-            Dictionary of equivalent site groups
-        """
-        lattice   = structure.get_cell()
-        positions = structure.get_scaled_positions()
-        numbers   = structure.get_atomic_numbers()
-        cell      = (lattice, positions, numbers)
-
-        symmetry_data = spglib.get_symmetry_dataset(cell, symprec=symprec)
-
-        if symmetry_data is None:
-            n_atoms = len(structure)
-            return {
-                i: {
-                    "indices":      np.array([i]),
-                    "multiplicity": 1,
-                    "element":      structure.get_chemical_symbols()[i],
-                }
-                for i in range(n_atoms)
-            }
-
-        equivalent_atoms = symmetry_data["equivalent_atoms"]
-        site_groups      = {}
-        for i, site_id in enumerate(np.unique(equivalent_atoms)):
-            atom_indices = np.where(equivalent_atoms == site_id)[0]
-            site_groups[i] = {
-                "indices":      atom_indices,
-                "multiplicity": len(atom_indices),
-                "element":      structure.get_chemical_symbols()[atom_indices[0]],
-            }
-        return site_groups
-
-    def calculate_geometric_fingerprint(self, structure, species, r_cut=5.0, n_max=8, l_max=6, sigma=0.5):
-        """
-        Calculate the L2-normalized, symmetry-weighted SOAP fingerprint F_geom.
-
-        Parameters
-        ----------
-        structure : ASE Atoms object
-        species   : list of str
-            Global species vocabulary (sorted, shared across all structures in the
-            dataset).  Using a global vocabulary is mandatory: DScribe sizes the
-            SOAP feature vector as
-                (n_species*(n_species+1)/2) * n_max^2 * (l_max+1)
-            so any per-structure local species list would produce a different
-            output dimension for every structure, making cross-structure
-            comparison undefined.
-        r_cut, n_max, l_max, sigma : SOAP hyperparameters
-
-        Returns
-        -------
-        F_geom : (soap_dim,) float64 array, L2-normalized
-        """
-        if not all(structure.pbc):
-            structure.pbc = [True, True, True]
-
-        site_groups = self.identify_equivalent_sites(structure, self.symprec)
-
-        soap_params = self.soap_params.copy()
-        soap_params.update({
-            'species': species,   # global vocabulary -- fixes dimension consistency
-            'r_cut':   r_cut,
-            'n_max':   n_max,
-            'l_max':   l_max,
-            'sigma':   sigma,
-        })
-        soap = SOAP(**soap_params)
-
-        soap_descriptors = soap.create(structure)   # (n_atoms, soap_dim)
-        soap_dim         = soap_descriptors.shape[1]
-
-        F_geom      = np.zeros(soap_dim, dtype=np.float64)
-        total_atoms = 0
-
-        for group_data in site_groups.values():
-            indices      = group_data["indices"]
-            multiplicity = group_data["multiplicity"]
-            total_atoms += multiplicity
-
-            site_soap = soap_descriptors[indices[0]]
-            for idx in indices[1:]:
-                if not np.allclose(site_soap, soap_descriptors[idx], rtol=1e-5, atol=1e-8):
-                    site_soap = np.mean(soap_descriptors[indices], axis=0)
-                    break
-
-            F_geom += multiplicity * site_soap
-
-        if total_atoms > 0:
-            F_geom /= total_atoms
-
-        norm = np.linalg.norm(F_geom)
-        if norm > 0.0:
-            F_geom /= norm
-
-        return F_geom
-
-    # ------------------------------------------------------------------
-    # Structural similarity via SOAP
-    # ------------------------------------------------------------------
-
-    def compute_structural_similarity(self, force_recompute=False):
-        """
-        Compute structural similarities using symmetry-aware SOAP descriptors.
-
-        Two-pass design
-        ---------------
-        Pass 1: read every CIF file once to collect the global species
-                vocabulary.  All SOAP descriptors must be built with the
-                same species list so that they have an identical, comparable
-                output dimension.
-        Pass 2: compute the L2-normalized, symmetry-weighted fingerprint for
-                each structure using the global vocabulary established in
-                Pass 1.
-
-        This eliminates the root cause of the dimension inconsistency present
-        in the original code, where each structure's SOAP was built from its
-        own local species set, yielding a different vector length per
-        structure.
-
-        Args:
-            force_recompute (bool): Force recomputation even if cache exists
-        """
-        if not force_recompute:
-            cached_data = self._load_from_cache(self.soap_cache)
-            if cached_data is not None:
-                self.soap_features = cached_data
-                print(f"[{ts()}] Loaded SOAP features from cache: shape {self.soap_features.shape}")
-                return
-
-        print(f"[{ts()}] Computing structural similarities using SOAP descriptors...")
-
-        # ------------------------------------------------------------------
-        # Locate CIF files and build id -> path mapping
-        # ------------------------------------------------------------------
-        data_dir = Path(self.data_path)
-        cif_files = list(set(
-            list((data_dir / self.task).glob("*.cif")) +
-            list((data_dir / self.task).rglob("*.cif"))
-        ))
-        print(f"[{ts()}] Found {len(cif_files)} CIF files under {data_dir / self.task}")
-
-        id_to_cif = {}
-        for cif_file in cif_files:
-            file_id = cif_file.stem
-            id_to_cif[file_id] = cif_file
-            if file_id.startswith("JVASP-"):
-                id_to_cif[file_id[6:]] = cif_file
-            else:
-                id_to_cif[f"JVASP-{file_id}"] = cif_file
-
-        # ------------------------------------------------------------------
-        # Resolve the CIF path for every structure_id upfront
-        # ------------------------------------------------------------------
-        print(f"[{ts()}] Resolving CIF paths for {len(self.structure_ids)} structures...")
-        resolved_cif_paths = []
-        for i, structure_id in enumerate(self.structure_ids):
-            cif_path = None
-            if i < len(self.structure_paths) and self.structure_paths[i]:
-                cif_path = Path(self.structure_paths[i])
-            if not cif_path or not cif_path.exists():
-                for potential_id in [
-                    structure_id,
-                    f"JVASP-{structure_id}",
-                    f"{structure_id}.cif",
-                    str(structure_id).replace("JVASP-", ""),
-                ]:
-                    if potential_id in id_to_cif:
-                        cif_path = id_to_cif[potential_id]
-                        break
-            resolved_cif_paths.append(cif_path)
-
-        # ------------------------------------------------------------------
-        # Pass 1: collect global species vocabulary
-        # All SOAP descriptors share this vocabulary, guaranteeing that every
-        # fingerprint vector has the same dimension and that corresponding
-        # dimensions encode the same pair-interaction channel.
-        # ------------------------------------------------------------------
-        print(f"[{ts()}] Pass 1: collecting global species vocabulary from all CIF files...")
-        all_species = set()
-        for cif_path in resolved_cif_paths:
-            structure = read(str(cif_path))
-            all_species.update(structure.get_chemical_symbols())
-        global_species = sorted(all_species)
-        print(f"[{ts()}] Global vocabulary: {len(global_species)} species: {global_species}")
-
-        # Expected SOAP output dimension (informational):
-        # (n_species*(n_species+1)/2) * n_max^2 * (l_max+1)
-        n_sp   = len(global_species)
-        n_max  = self.soap_params['n_max']
-        l_max  = self.soap_params['l_max']
-        expected_dim = (n_sp * (n_sp + 1) // 2) * n_max * n_max * (l_max + 1)
-        print(f"[{ts()}] Expected SOAP fingerprint dimension: {expected_dim}")
-
-        # ------------------------------------------------------------------
-        # Pass 2: compute fingerprints with the global species vocabulary
-        # ------------------------------------------------------------------
-        print(f"[{ts()}] Pass 2: computing fingerprints for {len(resolved_cif_paths)} structures...")
-        soap_features_list = []
-        for i, cif_path in enumerate(tqdm(resolved_cif_paths, desc="Computing SOAP")):
-            structure = read(str(cif_path))
-            F_geom = self.calculate_geometric_fingerprint(
-                structure,
-                global_species,
-                r_cut=self.soap_params['r_cut'],
-                n_max=self.soap_params['n_max'],
-                l_max=self.soap_params['l_max'],
-                sigma=self.soap_params['sigma'],
-            )
-            soap_features_list.append(F_geom)
-            if (i + 1) % 500 == 0:
-                print(f"[{ts()}] Processed {i + 1}/{len(resolved_cif_paths)} structures")
-
-        self.soap_features = np.array(soap_features_list, dtype=np.float64)
-        self._save_to_cache(self.soap_features, self.soap_cache)
-
-        print(f"[{ts()}] SOAP features computed: shape {self.soap_features.shape}")
-
-    # ------------------------------------------------------------------
-    # Weighting factors and influence scores
-    # ------------------------------------------------------------------
-
-    def compute_weighting_factors(self):
-        """
-        Compute weighting factors based on structural similarity.
-        w(x_i) = exp(-gamma * min_{j != i} d(x_i, x_j))
-        """
-        print(f"[{ts()}] Computing weighting factors...")
-
-        n_structures = len(self.soap_features)
-        nbrs = NearestNeighbors(n_neighbors=min(5, n_structures), algorithm='auto').fit(self.soap_features)
-        distances, indices = nbrs.kneighbors(self.soap_features)
-
-        if distances.shape[1] > 1:
-            min_distances = distances[:, 1]
-        else:
-            min_distances = np.ones(n_structures) * 0.1
-
-        weighting_factors = np.exp(-self.gamma * min_distances)
-        return weighting_factors
+        """Score only training structures. ALIGNN already returns alpha > 1."""
+        from scipy.special import expit
+        key = _key(self.Lambda)
+        if not force_recompute and key == self._unc_key and self.uncertainties is not None:
+            return
+        self._invalidate_scores()
+        cache = self.cache_dir / f"uncertainties_{key}.pkl"
+        values = None if force_recompute else self._load_from_cache(cache)
+        n = len(self.structure_ids)
+        if values is None:
+            values = np.empty(n, dtype=np.float64)
+            batch_size = int(self.config["Models"].get("batch_size", 64))
+            self.model.eval()
+            with torch.no_grad():
+                for start in tqdm(range(0, n, batch_size), desc="Training uncertainty"):
+                    inputs = [self._graph(p) for p in self.structure_paths[start:start+batch_size]]
+                    pair = [dgl.batch(list(group)).to(self.device) for group in zip(*inputs)]
+                    output = self.model(pair)
+                    if not isinstance(output, (list, tuple)) or len(output) != 4:
+                        raise ValueError("Expected ALIGNN outputs mu, v, alpha and beta")
+                    v, alpha, beta = (a.detach().cpu().numpy().astype(np.float64).reshape(-1)
+                                      for a in output[1:])
+                    if any(len(a) != len(inputs) or not np.isfinite(a).all() for a in (v,alpha,beta)):
+                        raise ValueError("Invalid evidential output shape or values")
+                    if (v <= 0).any() or (alpha <= 1).any() or (beta <= 0).any():
+                        raise ValueError("Invalid evidential distribution parameters")
+                    values[start:start+len(inputs)] = expit(beta/(alpha-1) * (-1+self.Lambda/v))
+            self._save_to_cache(values, cache)
+        if np.shape(values) != (n,) or not np.isfinite(values).all():
+            raise ValueError("Invalid uncertainty cache. Run with force_recompute=True.")
+        self.uncertainties, self._unc_key = values, key
 
     def compute_uncertainty_influence(self, force_recompute=False):
-        """
-        Compute uncertainty influence scores: I_unc(x_i) = unc(x_i) / w(x_i)
+        """Score in the train-only coordinate system used by EpsilonSearcher."""
+        if self.uncertainties is None or self._unc_key != _key(self.Lambda):
+            self.compute_uncertainties(force_recompute)
+        if self.soap_features is None or (self._soap_key is not None and
+                                          self._soap_key != _key(self.soap_params, self.symprec)):
+            self.compute_structural_similarity(force_recompute)
+        key = _key(self.Lambda, self.gamma, self.soap_params, self.symprec)
+        if not force_recompute and self._score_key == key and self.influence_scores is not None:
+            return
+        self._invalidate_scores()
+        cache = self.cache_dir / f"influence_{key}.pkl"
+        values = None if force_recompute else self._load_from_cache(cache)
+        if values is None:
+            values = self.uncertainties / self.compute_weighting_factors()
+            self._save_to_cache(values, cache)
+        if np.shape(values) != (len(self.structure_ids),) or not np.isfinite(values).all():
+            raise ValueError("Invalid influence scores")
+        self.influence_scores, self._score_key = values, key
 
-        Args:
-            force_recompute (bool): Force recomputation even if cache exists
-        """
+    def identify_equivalent_sites(self, structure, symprec=1e-5):
+        """Return symmetry groups, using individual atoms if symmetry is undetermined."""
+        import spglib
+        cell = (structure.get_cell(), structure.get_scaled_positions(), structure.numbers)
+        symmetry = spglib.get_symmetry_dataset(cell, symprec=symprec)
+        if symmetry is None:
+            labels = np.arange(len(structure))
+        elif hasattr(symmetry, "equivalent_atoms"):
+            labels = symmetry.equivalent_atoms
+        else:
+            labels = symmetry["equivalent_atoms"]
+        groups = {}
+        for i, site in enumerate(np.unique(labels)):
+            indices = np.flatnonzero(np.asarray(labels) == site)
+            groups[i] = {"indices": indices, "multiplicity": len(indices),
+                         "element": structure[int(indices[0])].symbol}
+        return groups
+
+    def _soap_row(self, structure, soap):
+        """Multiplicity-weighted site fingerprint in the descriptor's channel order."""
+        if not all(structure.pbc):
+            structure = structure.copy()
+            structure.pbc = True
+        values = soap.create(structure)
+        if hasattr(values, "todense"):
+            values = values.todense()
+        if values.ndim != 2 or len(values) != len(structure):
+            raise ValueError("Site-resolved SOAP requires average='off'.")
+        row = np.zeros(values.shape[1], dtype=np.float64)
+        for group in self.identify_equivalent_sites(structure, self.symprec).values():
+            sites = values[group["indices"]]
+            representative = sites[0]
+            if len(sites) > 1 and not np.allclose(sites[1:], sites[0], rtol=1e-5, atol=1e-8):
+                representative = sites.mean(axis=0)
+            row += group["multiplicity"] * representative
+        row /= len(structure)
+        norm = np.linalg.norm(row)
+        if not np.isfinite(norm) or norm == 0:
+            raise ValueError("Empty or non-finite SOAP fingerprint.")
+        return row / norm
+
+    def calculate_geometric_fingerprint(self, structure, species, r_cut=5.0,
+                                        n_max=8, l_max=6, sigma=0.5):
+        """Compute a dense fingerprint in an explicitly supplied species vocabulary."""
+        from dscribe.descriptors import SOAP
+        params = dict(self.soap_params, species=species, r_cut=r_cut,
+                      n_max=n_max, l_max=l_max, sigma=sigma)
+        return self._soap_row(structure, SOAP(**params))
+
+    def compute_structural_similarity(self, force_recompute=False):
+        """Build a sparse SOAP matrix in training order, without reading held-out CIFs."""
+        from itertools import combinations_with_replacement
+        from ase.io import read
+        from dscribe.descriptors import SOAP
+        from scipy.sparse import csr_matrix, isspmatrix_csr
+
+        key = _key(self.soap_params, self.symprec)
+        if not force_recompute and self._soap_key == key and self.soap_features is not None:
+            return
+        self._invalidate_scores()
+        self._soap_key = None
+        ids = tuple(self.structure_ids)
+        paths = self.structure_paths
+        if not ids or len(paths) != len(ids):
+            raise ValueError("Expected one CIF path per training structure.")
         if not force_recompute:
-            cached_data = self._load_from_cache(self.influence_cache)
-            if cached_data is not None:
-                self.influence_scores = cached_data
-                print(f"[{ts()}] Loaded influence scores from cache: shape {self.influence_scores.shape}")
+            cache = self._load_from_cache(self.soap_cache)
+            if (isinstance(cache, dict) and cache.get("ids") == ids
+                    and cache.get("params") == self.soap_params
+                    and cache.get("symprec") == self.symprec
+                    and isspmatrix_csr(cache.get("matrix"))
+                    and cache["matrix"].shape[0] == len(ids)):
+                self.soap_features = cache["matrix"]
+                self._soap_key = key
                 return
 
-        print(f"[{ts()}] Computing uncertainty influence scores...")
-        print(f"[{ts()}] Uncertainties shape: {self.uncertainties.shape}")
-        print(f"[{ts()}] SOAP features shape: {self.soap_features.shape}")
+        params = dict(self.soap_params)
+        params.pop("species", None)
+        if params.get("average", "off") != "off":
+            raise ValueError("Site-resolved SOAP requires average='off'.")
+        # Construct a single training vocabulary. Absent species contribute exactly
+        # zero. Compute only the channels present in each structure, then map the
+        # element pairs to shared columns using DScribe's own channel offsets.
+        species = set()
+        for path in tqdm(paths, desc="Training species"):
+            species.update(read(str(path)).get_chemical_symbols())
+        global_soap = SOAP(species=sorted(species), **params)
+        width = global_soap.get_number_of_features()
+        compressed = params.get("compression", {}).get("mode", "off") != "off"
+        data, columns, indptr = [], [], [0]
+        for path in tqdm(paths, desc="Training SOAP"):
+            structure = read(str(path))
+            if compressed:
+                # Compressed modes can mix elements. Use their native layout.
+                row = self._soap_row(structure, global_soap)
+                col = np.arange(width, dtype=np.int32)
+            else:
+                present = sorted(set(structure.get_chemical_symbols()))
+                local = SOAP(species=present, **params)
+                row = self._soap_row(structure, local)
+                col = np.empty(len(row), dtype=np.int32)
+                for pair in combinations_with_replacement(present, 2):
+                    target = global_soap.get_location(pair)
+                    col[local.get_location(pair)] = np.arange(target.start, target.stop)
+            keep = row != 0
+            data.append(row[keep])
+            columns.append(col[keep])
+            indptr.append(indptr[-1] + len(data[-1]))
 
-        if len(self.uncertainties.shape) > 1:
-            self.uncertainties = self.uncertainties.flatten()
+        self.soap_features = csr_matrix(
+            (np.concatenate(data), np.concatenate(columns), np.asarray(indptr)),
+            shape=(len(ids), width))
+        del data, columns
+        self.soap_features.sort_indices()
+        self._soap_key = key
+        self._save_to_cache({"ids": ids, "params": self.soap_params,
+                             "symprec": self.symprec, "matrix": self.soap_features},
+                            self.soap_cache)
 
-        weighting_factors = self.compute_weighting_factors()
-        print(f"[{ts()}] Weighting factors shape: {weighting_factors.shape}")
+    def _soap_distance_blocks(self, block_size=128):
+        """Exact all-pairs Euclidean distances, densifying only a row block."""
+        from scipy.sparse import issparse
+        from sklearn.utils.extmath import row_norms
+        features = self.soap_features
+        n = features.shape[0]
+        norms = row_norms(features, squared=True)
+        transpose = features.T.tocsr() if issparse(features) else features.T
+        for start in range(0, n, block_size):
+            stop = min(start + block_size, n)
+            dots = features[start:stop] @ transpose
+            # A missing sparse dot product is zero similarity, not zero distance.
+            distances = dots.toarray() if issparse(dots) else dots
+            distances *= -2.0
+            distances += norms[start:stop, None]
+            distances += norms[None, :]
+            np.maximum(distances, 0, out=distances)
+            np.sqrt(distances, out=distances)
+            distances[np.arange(stop - start), np.arange(start, stop)] = 0
+            yield start, distances
 
-        if len(weighting_factors.shape) > 1:
-            weighting_factors = weighting_factors.flatten()
-
-        self.influence_scores = self.uncertainties / weighting_factors
-
-        if len(self.influence_scores.shape) > 1:
-            self.influence_scores = self.influence_scores.flatten()
-
-        self._save_to_cache(self.influence_scores, self.influence_cache)
-
-        print(f"[{ts()}] Influence scores shape: {self.influence_scores.shape}")
-        print(f"[{ts()}] Influence scores min={self.influence_scores.min():.6f}  "
-              f"max={self.influence_scores.max():.6f}  "
-              f"mean={self.influence_scores.mean():.6f}  "
-              f"std={self.influence_scores.std():.6f}")
-
-    # ------------------------------------------------------------------
-    # FUSION: structural relationship pre-computation
-    # ------------------------------------------------------------------
+    def compute_weighting_factors(self):
+        """Evaluate the original Euclidean nearest-neighbor rule on training rows."""
+        n = self.soap_features.shape[0]
+        if n == 1:
+            return np.exp(-self.gamma * np.array([0.1]))
+        nearest = np.empty(n, dtype=np.float64)
+        for start, distances in self._soap_distance_blocks():
+            stop = start + len(distances)
+            distances[np.arange(len(distances)), np.arange(start, stop)] = np.inf
+            nearest[start:stop] = distances.min(axis=1)
+        return np.exp(-self.gamma * nearest)
 
     def _precompute_structural_relationships(self):
-        """Pre-compute structural relationships for FUSION dynamic optimization."""
-        print(f"[{ts()}] Pre-computing structural relationships for dynamic optimization...")
-
-        self.distance_matrix = pairwise_distances(self.soap_features, metric='euclidean')
-
-        k   = min(10, len(self.soap_features) - 1)
-        knn = NearestNeighbors(n_neighbors=k, metric='precomputed')
-        knn.fit(self.distance_matrix)
-        self.neighbor_distances, self.neighbor_indices = knn.kneighbors(self.distance_matrix)
-
-        self.diversity_scores = np.zeros(len(self.soap_features))
-        for i in range(len(self.soap_features)):
-            local_density = np.mean(self.neighbor_distances[i, 1:])
-            self.diversity_scores[i] = 1.0 / (local_density + 1e-8)
-
+        """Only the dynamic optimizers need the full training distance matrix."""
+        n = self.soap_features.shape[0]
+        k = min(n, max(2, min(10, n - 1)))
+        self.distance_matrix = np.empty((n, n), dtype=np.float64)
+        self.neighbor_indices = np.empty((n, k), dtype=np.intp)
+        self.neighbor_distances = np.empty((n, k), dtype=np.float64)
+        for start, distances in self._soap_distance_blocks():
+            stop = start + len(distances)
+            self.distance_matrix[start:stop] = distances
+            # Put self first even when distinct structures have identical fingerprints.
+            distances[np.arange(len(distances)), np.arange(start, stop)] = -1.0
+            neighbors = np.argpartition(distances, k - 1, axis=1)[:, :k]
+            d = np.take_along_axis(distances, neighbors, axis=1)
+            order = d.argsort(axis=1)
+            self.neighbor_indices[start:stop] = np.take_along_axis(neighbors, order, axis=1)
+            self.neighbor_distances[start:stop] = np.take_along_axis(d, order, axis=1)
+        self.neighbor_distances[:, 0] = 0
+        density = self.neighbor_distances[:, 1:].mean(axis=1) if n > 1 else np.ones(1)
+        self.diversity_scores = 1.0 / (density + 1e-8)
         quantiles = np.quantile(self.influence_scores, [0.2, 0.4, 0.6, 0.8])
-        self.influence_clusters = {
-            'very_low':  np.where(self.influence_scores <= quantiles[0])[0],
-            'low':       np.where((self.influence_scores > quantiles[0]) &
-                                  (self.influence_scores <= quantiles[1]))[0],
-            'medium':    np.where((self.influence_scores > quantiles[1]) &
-                                  (self.influence_scores <= quantiles[2]))[0],
-            'high':      np.where((self.influence_scores > quantiles[2]) &
-                                  (self.influence_scores <= quantiles[3]))[0],
-            'very_high': np.where(self.influence_scores > quantiles[3])[0],
-        }
+        bins = np.searchsorted(quantiles, self.influence_scores, side="left")
+        names = ("very_low", "low", "medium", "high", "very_high")
+        self.influence_clusters = {name: np.flatnonzero(bins == i) for i, name in enumerate(names)}
 
-        print(f"[{ts()}] Distance matrix shape: {self.distance_matrix.shape}")
-        print(f"[{ts()}] Diversity scores range: "
-              f"[{self.diversity_scores.min():.3f}, {self.diversity_scores.max():.3f}]")
-        print(f"[{ts()}] Influence cluster sizes: "
-              f"{[len(v) for v in self.influence_clusters.values()]}")
-
-    # ------------------------------------------------------------------
-    # FUSION: dynamic value function
-    # ------------------------------------------------------------------
 
     def fusion_dynamic_value_function(self, candidate_idx, current_selection):
         """
@@ -600,7 +489,7 @@ class FUSION:
         Returns:
             Dynamic value score (quality, diversity, redundancy, coverage)
         """
-        selection_hash = hash(current_selection.tobytes())
+        selection_hash = np.packbits(current_selection).tobytes()
         cache_key      = (candidate_idx, selection_hash)
 
         if cache_key in self.value_cache:
@@ -650,6 +539,8 @@ class FUSION:
                        + w_redundancy * (-redundancy_penalty)
                        + w_coverage  * coverage_bonus)
 
+        if len(self.value_cache) >= 10000:
+            self.value_cache.clear()
         self.value_cache[cache_key] = dynamic_value
         return dynamic_value
 
@@ -733,6 +624,8 @@ class FUSION:
         if self.distance_matrix is None:
             self._precompute_structural_relationships()
 
+        if beam_width < 1:
+            raise ValueError("beam_width must be positive")
         beam        = [np.zeros(len(self.influence_scores), dtype=bool)]
         beam_scores = [0.0]
 
@@ -760,7 +653,7 @@ class FUSION:
 
                     n_selected = np.sum(current_solution)
                     n_expand   = min(beam_width, len(candidate_values)) if n_selected < 10 \
-                                 else min(beam_width // 2, len(candidate_values))
+                                 else min(max(1, beam_width // 2), len(candidate_values))
 
                     for i in range(n_expand):
                         candidate, value = candidate_values[i]
@@ -805,11 +698,8 @@ class FUSION:
         if self.distance_matrix is None:
             self._precompute_structural_relationships()
 
-        temp_epsilon  = self.epsilon
-        self.epsilon  = self.epsilon * 1.1
         self.fusion_fast_dynamic_greedy(max_iterations=100)
         current_mask  = self.pruning_mask.copy()
-        self.epsilon  = temp_epsilon
 
         current_count    = np.sum(current_mask)
         current_influence = np.mean(self.influence_scores[current_mask]) if current_count > 0 else 0.0
@@ -817,6 +707,7 @@ class FUSION:
         best_mask  = current_mask.copy()
         best_count = current_count
 
+        rng = np.random.default_rng(self.random_state)
         temp_initial = 10.0
         temp_final   = 0.01
 
@@ -829,7 +720,7 @@ class FUSION:
 
             neighbor_mask = current_mask.copy()
 
-            if np.random.rand() < 0.7:
+            if rng.random() < 0.7:
                 candidates = np.where(~current_mask)[0]
                 if len(candidates) > 0:
                     values = []
@@ -841,16 +732,18 @@ class FUSION:
                     if values:
                         values.sort(key=lambda x: x[1], reverse=True)
                         top_candidates = values[:min(5, len(values))]
-                        weights        = np.exp([v[1] / (temp + 1e-8) for v in top_candidates])
+                        logits = np.array([v[1] for v in top_candidates])
+                        weights = np.exp((logits - logits.max()) / (temp + 1e-8))
                         weights       /= np.sum(weights)
-                        chosen_idx     = np.random.choice(len(top_candidates), p=weights)
+                        chosen_idx     = rng.choice(len(top_candidates), p=weights)
                         neighbor_mask[top_candidates[chosen_idx][0]] = True
             else:
                 selected_indices = np.where(current_mask)[0]
                 if len(selected_indices) > 0:
                     selected_influences = self.influence_scores[selected_indices]
-                    removal_probs       = selected_influences / np.sum(selected_influences)
-                    chosen_idx          = np.random.choice(len(selected_indices), p=removal_probs)
+                    total = np.sum(selected_influences)
+                    removal_probs = selected_influences / total if total > 0 else None
+                    chosen_idx          = rng.choice(len(selected_indices), p=removal_probs)
                     neighbor_mask[selected_indices[chosen_idx]] = False
 
             neighbor_count = np.sum(neighbor_mask)
@@ -863,7 +756,7 @@ class FUSION:
 
             if feasible:
                 delta_e = neighbor_count - current_count
-                if delta_e > 0 or (temp > temp_final and np.random.rand() < np.exp(delta_e / temp)):
+                if delta_e > 0 or (temp > temp_final and rng.random() < np.exp(delta_e / temp)):
                     current_mask      = neighbor_mask
                     current_count     = neighbor_count
                     current_influence = neighbor_influence
@@ -879,482 +772,180 @@ class FUSION:
         print(f"[{ts()}] FUSION Enhanced SA completed. Best ratio: {ratio:.4f}")
         return ratio
 
-    # ------------------------------------------------------------------
-    # Legacy optimization methods (for compatibility)
-    # ------------------------------------------------------------------
 
-    def optimize_pruning_mask(self, indices=None):
-        """
-        Legacy greedy optimization (for compatibility).
-
-        Args:
-            indices (list): Optional list of indices to consider for pruning.
-        """
-        print(f"[{ts()}] Running legacy greedy optimization...")
-
-        if indices is not None:
-            mask             = np.zeros(len(self.influence_scores), dtype=bool)
-            mask[indices]    = True
-            influence_scores = self.influence_scores[mask]
-        else:
-            influence_scores = self.influence_scores
-
-        print(f"[{ts()}] Influence scores shape: {influence_scores.shape}")
-        print(f"[{ts()}] Number of structures: {len(influence_scores)}")
-
-        if len(influence_scores.shape) > 1:
-            influence_scores = influence_scores.flatten()
-
-        n_structures  = len(influence_scores)
-        sorted_indices = np.argsort(influence_scores)
-        sorted_scores  = influence_scores[sorted_indices]
-
-        max_index      = 0
-        cumulative_sum = 0.0
-
-        print(f"[{ts()}] Finding optimal pruning (epsilon={self.epsilon})...")
-
-        for i in range(n_structures):
-            cumulative_sum  += float(sorted_scores[i])
-            cumulative_mean  = cumulative_sum / (i + 1)
-            if cumulative_mean <= self.epsilon:
-                max_index = i + 1
-            else:
-                break
-            if i % 1000 == 0:
-                print(f"[{ts()}] Processed {i + 1}/{n_structures}, current mean: {cumulative_mean:.6f}")
-
+    @staticmethod
+    def _positions(indices, n):
         if indices is None:
-            self.pruning_mask = np.zeros(n_structures, dtype=bool)
-            self.pruning_mask[sorted_indices[:max_index]] = True
-        else:
-            self.pruning_mask = np.zeros(len(self.influence_scores), dtype=bool)
-            for i in range(max_index):
-                self.pruning_mask[indices[sorted_indices[i]]] = True
+            return np.arange(n, dtype=np.intp)
+        a = np.asarray(indices)
+        if (a.ndim != 1 or a.dtype.kind not in "iu" or not len(a)
+                or np.any(a < 0) or np.any(a >= n) or len(np.unique(a)) != len(a)):
+            raise ValueError("Expected unique, in-range training row positions")
+        return a.astype(np.intp, copy=False)
 
-        pruning_ratio = max_index / n_structures
-        print(f"[{ts()}] Legacy greedy completed: {max_index}/{n_structures} structures selected for removal")
-        print(f"[{ts()}] Pruning ratio: {pruning_ratio:.4f}")
-        return pruning_ratio
+    def optimize_pruning_mask(self, indices=None, *, max_remove=None):
+        """Greedy over training ROW POSITIONS. Read and write through the same map."""
+        scores = self.influence_scores
+        pos = self._positions(indices, len(scores))
+        # Resolve ties by row position, independently of the supplied order.
+        order = pos[np.lexsort((pos, scores[pos]))]
+        means = np.cumsum(scores[order], dtype=np.float64) / np.arange(1, len(order)+1)
+        # Round-off can make adjacent equal-score prefix means cross epsilon.
+        # Choose the longest feasible prefix, not the number of feasible prefixes.
+        if max_remove is not None:
+            if not isinstance(max_remove, (int, np.integer)) or not 0 <= max_remove <= len(pos):
+                raise ValueError("Invalid removal cap")
+            means = means[:max_remove]
+        valid = np.flatnonzero(means <= self.epsilon)
+        count = int(valid[-1]) + 1 if valid.size else 0
+        self.pruning_mask = np.zeros(len(scores), dtype=bool)
+        self.pruning_mask[order[:count]] = True
+        return count / len(pos)
+
+    def _optimize(self, method, positions=None, **kwargs):
+        pos = self._positions(positions, len(self.structure_ids))
+        if not np.isfinite(self.epsilon) or self.epsilon < 0:
+            raise ValueError("epsilon must be finite and nonnegative")
+        if method == "greedy":
+            return self.optimize_pruning_mask(pos, **kwargs)
+        # Use a local view for every dynamic method. A test/validation ID has
+        # no position in the training arrays and cannot enter the candidate pool.
+        view = self
+        if positions is not None:
+            view = copy.copy(self)
+            view.structure_ids = [self.structure_ids[p] for p in pos]
+            view.influence_scores = self.influence_scores[pos]
+            view.soap_features = self.soap_features[pos]
+            view.distance_matrix = None
+            view.value_cache = {}
+        methods = {
+            "fusion_dynamic_greedy": view.fusion_fast_dynamic_greedy,
+            "fusion_beam_search": view.fusion_adaptive_beam_search,
+            "fusion_enhanced_sa": view.fusion_enhanced_simulated_annealing,
+            "sa": view.fusion_enhanced_simulated_annealing,
+        }
+        if method not in methods:
+            raise ValueError(f"Unknown pruning method: {method}")
+        methods[method](**kwargs)
+        if view is not self:
+            self.pruning_mask = np.zeros(len(self.structure_ids), dtype=bool)
+            self.pruning_mask[pos] = view.pruning_mask
+        return int(self.pruning_mask.sum()) / len(pos)
 
     def simulated_annealing_optimization(self, max_iterations=10000, indices=None):
-        """Legacy simulated annealing optimization (for compatibility)."""
-        print(f"[{ts()}] Using legacy simulated annealing (delegates to FUSION enhanced SA)...")
-        return self.fusion_enhanced_simulated_annealing(max_iterations // 2)
+        return self._optimize("sa", positions=indices, max_iterations=max_iterations//2)
 
-    # ------------------------------------------------------------------
-    # Main execution
-    # ------------------------------------------------------------------
-
-    def run(self, optimization_method='fusion_dynamic_greedy', force_recompute=False, indices=None, **kwargs):
-        """
-        Execute the complete FUSION pipeline.
-
-        Args:
-            optimization_method (str): One of
-                'fusion_dynamic_greedy', 'fusion_beam_search', 'fusion_enhanced_sa',
-                'greedy', 'sa'
-            force_recompute (bool): Force recomputation of all steps
-            indices (list): Optional list of indices to consider for pruning
-            **kwargs: Additional arguments for the chosen optimization method
-
-        Returns:
-            dict: Results containing pruning mask, pruning ratio, and other metrics
-        """
-        self.compute_uncertainties(force_recompute=force_recompute)
-        self.compute_structural_similarity(force_recompute=force_recompute)
-        self.compute_uncertainty_influence(force_recompute=force_recompute)
-
-        print(f"[{ts()}] Using optimization method: {optimization_method}")
-
-        if optimization_method == 'fusion_dynamic_greedy':
-            pruning_ratio = self.fusion_fast_dynamic_greedy(**kwargs)
-        elif optimization_method == 'fusion_beam_search':
-            pruning_ratio = self.fusion_adaptive_beam_search(**kwargs)
-        elif optimization_method == 'fusion_enhanced_sa':
-            pruning_ratio = self.fusion_enhanced_simulated_annealing(**kwargs)
-        elif optimization_method == 'greedy':
-            pruning_ratio = self.optimize_pruning_mask(indices=indices)
-        elif optimization_method == 'sa':
-            pruning_ratio = self.simulated_annealing_optimization(indices=indices, **kwargs)
-        else:
-            print(f"[{ts()}] Unknown optimization method '{optimization_method}', "
-                  f"falling back to fusion_dynamic_greedy")
-            pruning_ratio = self.fusion_fast_dynamic_greedy(**kwargs)
-
-        return {
-            'structure_ids':    self.structure_ids,
-            'pruning_mask':     self.pruning_mask,
-            'uncertainties':    self.uncertainties,
-            'influence_scores': self.influence_scores,
-            'pruning_ratio':    pruning_ratio,
-            'targets':          self.targets,
-            'soap_features':    self.soap_features,
-            'structure_paths':  self.structure_paths,
-            'optimization_method': optimization_method,
-        }
-
-    # ------------------------------------------------------------------
-    # JSON split generation
-    # ------------------------------------------------------------------
+    def run(self, optimization_method="fusion_dynamic_greedy", force_recompute=False,
+            indices=None, **kwargs):
+        """Optional indices are CIF IDs from the training split, in arbitrary order."""
+        positions = None
+        if indices is not None:
+            try:
+                positions = [self._position[_int_id(i)] for i in indices]
+            except KeyError as exc:
+                raise ValueError(f"CIF ID {exc.args[0]} is outside the training set") from exc
+            positions = self._positions(positions, len(self.structure_ids))
+        self.compute_uncertainties(force_recompute)
+        self.compute_structural_similarity(force_recompute)
+        self.compute_uncertainty_influence(force_recompute)
+        ratio = self._optimize(optimization_method, positions, **kwargs)
+        return dict(structure_ids=self.structure_ids.copy(), pruning_mask=self.pruning_mask.copy(),
+                    uncertainties=self.uncertainties, influence_scores=self.influence_scores,
+                    pruning_ratio=ratio, targets=None, soap_features=self.soap_features,
+                    structure_paths=self.structure_paths.copy(), optimization_method=optimization_method)
 
     def generate_json_splits(self, epsilon_values, output_dir="./fusion_output",
-                             test_size=0.15, val_size=0.15, random_state=42,
-                             optimization_method='fusion_dynamic_greedy'):
-        """
-        Generate train, val, and test JSON documents with data splits using FUSION.
-        Output files are written to {output_dir}/{YYYYMMDD-HHMMSS}/.
-        """
-        run_stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        run_dir   = os.path.join(output_dir, run_stamp)
-        os.makedirs(run_dir, exist_ok=True)
-        print(f"[{ts()}] Output directory: {run_dir}")
-
-        n_structures    = len(self.structure_ids)
-        all_indices     = np.arange(n_structures)
-
-        train_val_indices, test_indices = train_test_split(
-            all_indices, test_size=test_size, random_state=random_state
-        )
-        val_size_adjusted = val_size / (1 - test_size)
-        train_indices, val_indices = train_test_split(
-            train_val_indices, test_size=val_size_adjusted, random_state=random_state
-        )
-
-        print(f"[{ts()}] Dataset split:")
-        print(f"[{ts()}]   Total structures: {n_structures}")
-        print(f"[{ts()}]   Training set    : {len(train_indices)} ({len(train_indices)/n_structures:.2%})")
-        print(f"[{ts()}]   Validation set  : {len(val_indices)}   ({len(val_indices)/n_structures:.2%})")
-        print(f"[{ts()}]   Test set        : {len(test_indices)}  ({len(test_indices)/n_structures:.2%})")
-
-        json_docs = {"train": {}, "val": {}, "test": {}}
-        actual_pruning_ratios = {}
-
-        json_docs["train"]["0"] = train_indices.tolist()
-        json_docs["val"]["0"]   = val_indices.tolist()
-        json_docs["test"]["0"]  = test_indices.tolist()
-        actual_pruning_ratios[0] = 0.0
-
-        for model_num, epsilon in epsilon_values.items():
-            if model_num == 0:
-                continue
-
-            model_str  = str(model_num)
-            self.epsilon = epsilon
-            print(f"[{ts()}] Processing model {model_num} with epsilon={epsilon} "
-                  f"using {optimization_method}")
-
-            combined_indices = np.concatenate([train_indices, val_indices])
-            results          = self.run(optimization_method=optimization_method,
-                                        force_recompute=False, indices=combined_indices)
-
-            actual_pruning_ratios[model_num] = results['pruning_ratio']
-
-            retained_indices = np.where(~results['pruning_mask'])[0]
-            retained_indices = retained_indices[np.isin(retained_indices, combined_indices)]
-            retained_train   = np.intersect1d(retained_indices, train_indices)
-            retained_val     = np.intersect1d(retained_indices, val_indices)
-
-            json_docs["train"][model_str] = retained_train.tolist()
-            json_docs["val"][model_str]   = retained_val.tolist()
-            json_docs["test"][model_str]  = test_indices.tolist()
-
-            print(f"[{ts()}] Model {model_num}: "
-                  f"train={len(retained_train)}  val={len(retained_val)}  "
-                  f"test={len(test_indices)}  "
-                  f"removed={len(combined_indices)-len(retained_train)-len(retained_val)}")
-
-        for split, data in json_docs.items():
-            out_path = os.path.join(run_dir, f"{split}.json")
-            with open(out_path, 'w') as f:
-                json.dump(data, f, indent=2)
-            print(f"[{ts()}] Saved {out_path}")
-
-        ratios_path = os.path.join(run_dir, "pruning_ratios.json")
-        with open(ratios_path, 'w') as f:
-            json.dump(actual_pruning_ratios, f, indent=2)
-        print(f"[{ts()}] Saved {ratios_path}")
-
-        mapping = {
-            "metadata": {
-                "generated_at":       datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "optimization_method": optimization_method,
-                "total_models":        len(actual_pruning_ratios),
-                "task":                self.task,
-                "lambda":              self.Lambda,
-            },
-            "model_data": {
-                str(m): {"epsilon": epsilon_values.get(m, "N/A"),
-                          "pruning_ratio": actual_pruning_ratios[m]}
-                for m in sorted(actual_pruning_ratios)
-            },
-        }
-        mapping_path = os.path.join(run_dir, "epsilon_ratio_mapping.json")
-        with open(mapping_path, 'w') as f:
-            json.dump(mapping, f, indent=2)
-        print(f"[{ts()}] Saved {mapping_path}")
-
-        print(f"[{ts()}] Summary:")
-        for m in sorted(actual_pruning_ratios):
-            print(f"[{ts()}]   model {m}: epsilon={epsilon_values.get(m,'N/A')}  "
-                  f"pruning_ratio={actual_pruning_ratios[m]:.4f}")
-
-        return json_docs
+                             test_size=None, val_size=None, random_state=None,
+                             optimization_method="fusion_dynamic_greedy", **kwargs):
+        """Use the checkpoint partition, rejecting any inconsistent explicit request."""
+        self._check_request(random_state, test_size, val_size)
+        return self._export(epsilon_values, output_dir, optimization_method, **kwargs)
 
     def generate_json_splits_from_predefined(self, epsilon_values, predefined_splits,
                                              output_dir="./fusion_output",
-                                             optimization_method='fusion_dynamic_greedy'):
-        """
-        Generate pruned JSON documents from predefined train/val/test splits.
-        Output files are written to {output_dir}/{YYYYMMDD-HHMMSS}/.
-        """
-        run_stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        run_dir   = os.path.join(output_dir, run_stamp)
-        os.makedirs(run_dir, exist_ok=True)
-        print(f"[{ts()}] Output directory: {run_dir}")
+                                             optimization_method="fusion_dynamic_greedy", **kwargs):
+        self._require_same_split(predefined_splits)
+        return self._export(epsilon_values, output_dir, optimization_method, **kwargs)
 
-        original_train_indices = np.array(predefined_splits['train'])
-        original_val_indices   = np.array(predefined_splits['val'])
-        test_indices           = np.array(predefined_splits['test'])
-
-        n_structures = len(self.structure_ids)
-        print(f"[{ts()}] Predefined splits: total={n_structures}  "
-              f"train={len(original_train_indices)}  "
-              f"val={len(original_val_indices)}  "
-              f"test={len(test_indices)}  "
-              f"method={optimization_method}")
-
-        json_docs = {"train": {}, "val": {}, "test": {}}
-        actual_pruning_ratios = {}
-
-        json_docs["train"]["0"] = original_train_indices.tolist()
-        json_docs["val"]["0"]   = original_val_indices.tolist()
-        json_docs["test"]["0"]  = test_indices.tolist()
-        actual_pruning_ratios[0] = 0.0
-
-        for model_num, epsilon in epsilon_values.items():
-            if model_num == 0:
+    def _export(self, epsilon_values, output_dir, method, *, removal_caps=None, **kwargs):
+        docs = {name: {"0": self.splits[name].copy()} for name in SPLITS}
+        ratios = {"0": 0.0}
+        model_data = {"0": {"epsilon": 0., "pruning_ratio": 0.}}
+        before = len(self.structure_ids)
+        for key, value in epsilon_values.items():
+            key = str(key)
+            if key == "0":
                 continue
+            if key in ratios:
+                raise ValueError(f"Duplicate model key {key}")
+            self.epsilon = float(value)
+            options = dict(kwargs)
+            if removal_caps is not None:
+                options["max_remove"] = removal_caps[key]
+            result = self.run(optimization_method=method, **options)
+            kept = [i for i, remove in zip(self.structure_ids, result["pruning_mask"]) if not remove]
+            if not kept:
+                raise ValueError(f"Threshold {value} would leave no training data")
+            docs["train"][key] = kept
+            for name in ("val", "test"):
+                docs[name][key] = self.splits[name].copy()
+            ratios[key] = (before - len(kept)) / before
+            model_data[key] = {"epsilon": self.epsilon, "pruning_ratio": ratios[key]}
+            print(f"Model {key}: train={len(kept)}/{before} removed={ratios[key]:.3%}")
+        folder = Path(output_dir) / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        folder.mkdir(parents=True, exist_ok=False)
+        meta = dict(task=self.task, optimization_method=method, total_models=len(ratios),
+                    gamma=self.gamma, generated_at=datetime.now().isoformat(timespec="seconds"),
+                    checkpoint_sha256=self.checkpoint_sha256, split_config=self.split_config,
+                    id_type="CIF", pruning_denominator="unpruned_train", **{"lambda": self.Lambda})
+        mapping = {"metadata": meta, "model_data": model_data}
+        for name, payload in {**docs, "pruning_ratios": ratios,
+                              "epsilon_ratio_mapping": mapping}.items():
+            with (folder / f"{name}.json").open("w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2, allow_nan=False)
+        self.output_dir = folder
+        print(f"Saved JSON splits to {folder}")
+        return docs
 
-            model_str    = str(model_num)
-            self.epsilon = epsilon
-            print(f"[{ts()}] Processing model {model_num} with epsilon={epsilon} "
-                  f"using {optimization_method}")
-
-            combined_indices = np.concatenate([original_train_indices, original_val_indices])
-            results          = self.run(optimization_method=optimization_method,
-                                        force_recompute=False, indices=combined_indices)
-
-            actual_pruning_ratios[model_num] = results['pruning_ratio']
-
-            retained_indices = np.where(~results['pruning_mask'])[0]
-            retained_indices = retained_indices[np.isin(retained_indices, combined_indices)]
-            retained_train   = np.intersect1d(retained_indices, original_train_indices)
-            retained_val     = np.intersect1d(retained_indices, original_val_indices)
-
-            json_docs["train"][model_str] = retained_train.tolist()
-            json_docs["val"][model_str]   = retained_val.tolist()
-            json_docs["test"][model_str]  = test_indices.tolist()
-
-            print(f"[{ts()}] Model {model_num}: "
-                  f"train={len(retained_train)}  val={len(retained_val)}  "
-                  f"test={len(test_indices)}  "
-                  f"removed={len(combined_indices)-len(retained_train)-len(retained_val)}")
-
-        for split, data in json_docs.items():
-            out_path = os.path.join(run_dir, f"{split}.json")
-            with open(out_path, 'w') as f:
-                json.dump(data, f, indent=2)
-            print(f"[{ts()}] Saved {out_path}")
-
-        ratios_path = os.path.join(run_dir, "pruning_ratios.json")
-        with open(ratios_path, 'w') as f:
-            json.dump(actual_pruning_ratios, f, indent=2)
-        print(f"[{ts()}] Saved {ratios_path}")
-
-        return json_docs
+    def generate_target_splits(self, ratios=(0., .2, .4, .6, .8),
+                               output_dir="./fusion_output", force_recompute=False):
+        """Exact greedy target counts, rounded down. Resolve equal-score ties by position."""
+        ratios = list(ratios)
+        if not ratios or ratios[0] != 0 or any(not 0 <= r < 1 for r in ratios):
+            raise ValueError("Start with the unpruned ratio 0, then use fractions below 1")
+        self.compute_uncertainties(force_recompute)
+        self.compute_structural_similarity(force_recompute)
+        self.compute_uncertainty_influence(force_recompute)
+        scores = np.sort(self.influence_scores)
+        means = np.cumsum(scores, dtype=np.float64) / np.arange(1, len(scores)+1)
+        caps = {str(k): int(len(scores)*Decimal(str(r))) for k, r in enumerate(ratios)}
+        eps = {k: float(means[count-1]) if count else 0.0 for k, count in caps.items()}
+        return self._export(eps, output_dir, "greedy", removal_caps=caps)
 
 
-# Alias for backward compatibility
 MAPS = FUSION
 
 
-# ------------------------------------------------------------------
-# Standalone helpers
-# ------------------------------------------------------------------
-
-def load_splits_from_json_files(train_file, val_file, test_file, model_key="0"):
-    """Load train/val/test splits from existing JSON files."""
-    with open(train_file, 'r') as f:
-        train_data = json.load(f)
-    with open(val_file, 'r') as f:
-        val_data = json.load(f)
-    with open(test_file, 'r') as f:
-        test_data = json.load(f)
-
-    predefined_splits = {
-        'train': train_data.get(model_key, []),
-        'val':   val_data.get(model_key,   []),
-        'test':  test_data.get(model_key,  []),
-    }
-
-    print(f"[{ts()}] Loaded predefined splits: "
-          f"train={len(predefined_splits['train'])}  "
-          f"val={len(predefined_splits['val'])}  "
-          f"test={len(predefined_splits['test'])}")
-
-    return predefined_splits
-
-
-# ------------------------------------------------------------------
-# Entry points
-# ------------------------------------------------------------------
-
-def main_with_predefined_splits():
-    """Main function for running FUSION with predefined splits."""
-    for model_key in ["0", "1", "2", "3", "4"]:
-        config_path      = "config.yml"
-        checkpoint_path  = "/home/wangxiean/PycharmProjects/MAPS/surrogate/jdft2d/ALIGNN/model_best.pth.tar"
-        data_path        = "/data1/tanliqin/uq-ood-mat/data/"
-        cache_dir        = "./fusion_cache_lambda0"
-        task             = "jdft2d"
-        json_output_dir  = f"./FUSION_output/{task}_lambda0_ood/model_key_{model_key}"
-
-        fusion = FUSION(
-            config_path=config_path,
-            checkpoint_path=checkpoint_path,
-            data_path=data_path,
-            task=task,
-            epsilon=0.01,
-            gamma=0.1,
-            cache_dir=cache_dir,
-            Lambda=0,
-        )
-
-        fusion.soap_params.update({
-            'r_cut': 5.0, 'n_max': 8, 'l_max': 6,
-            'sigma': 0.5, 'periodic': True, 'average': 'off', 'sparse': False,
-        })
-        fusion.symprec = 1e-5
-
-        fusion.compute_uncertainties(force_recompute=False)
-        fusion.compute_structural_similarity(force_recompute=False)
-        fusion.compute_uncertainty_influence(force_recompute=False)
-
-        searcher         = EpsilonSearcher(fusion)
-        target_ratios    = [0, 0.2, 0.4, 0.6, 0.8]
-        optimal_epsilons = searcher.optimize_epsilon_for_target_ratios(target_ratios)
-        epsilon_values   = {i: eps for i, eps in enumerate(optimal_epsilons.values())}
-
-        predefined_splits = load_splits_from_json_files(
-            train_file="/data1/tanliqin/uq-ood-mat/folds/jdft2d_folds/train/SOAP_jdft2d_LOCO_target_clusters40_train.json",
-            val_file="/data1/tanliqin/uq-ood-mat/folds/jdft2d_folds/val/SOAP_jdft2d_LOCO_target_clusters40_val.json",
-            test_file="/data1/tanliqin/uq-ood-mat/folds/jdft2d_folds/test/SOAP_jdft2d_LOCO_target_clusters40_test.json",
-            model_key=model_key,
-        )
-
-        print(f"[{ts()}] Generating JSON documents with FUSION optimization...")
-        json_docs = fusion.generate_json_splits_from_predefined(
-            epsilon_values=epsilon_values,
-            predefined_splits=predefined_splits,
-            output_dir=json_output_dir,
-            optimization_method='fusion_dynamic_greedy',
-        )
-
-        print(f"[{ts()}] Summary of FUSION-generated JSON documents:")
-        for split, model_data in json_docs.items():
-            print(f"[{ts()}] {split.upper()} set:")
-            for model, indices in model_data.items():
-                print(f"[{ts()}]   Model {model}: {len(indices)} structures")
-
-
 def main():
-    """
-    Main function for running FUSION from scratch.
-    """
-    config_path = "config.yml"
-    checkpoint_paths = [
-        "surrogate/perovskites/ALIGNN/example.pth.tar",
-    ]
-    data_path = "/data1/tanliqin/uq-ood-mat/data/"
-    tasks = ["perovskites",]
-
-    # Test different optimization methods
-    optimization_methods = [
-        "greedy",
-        # 'fusion_dynamic_greedy',  # Fastest, good quality
-        # 'fusion_beam_search',  # Best balance of speed/quality
-        # 'fusion_enhanced_sa'  # Best quality, slower
-    ]
-
-    # for lambda_value in range(-5, 6):
-    for lambda_value in [0]:
-        cache_dir = f"./fusion_cache/lambda{lambda_value}"
-        for task_idx in range(len(tasks)):
-            start_time = time.time()
-            for seed in range(1):
-                checkpoint_path = checkpoint_paths[task_idx]
-                task_name = tasks[task_idx]
-
-                for opt_method in optimization_methods:
-                    json_output_dir = f"./FUSION_output/{task_name}/lambda_{lambda_value}_{opt_method}/seed{seed}"
-
-                    # Initialize FUSION
-                    fusion = FUSION(
-                        config_path=config_path,
-                        checkpoint_path=checkpoint_path,
-                        data_path=data_path,
-                        task=task_name,
-                        epsilon=0,
-                        gamma=0.1,
-                        cache_dir=cache_dir,
-                        Lambda=lambda_value
-                    )
-
-                    # Update SOAP parameters
-                    fusion.soap_params.update({
-                        'r_cut': 5.0,
-                        'n_max': 8,
-                        'l_max': 6,
-                        'sigma': 0.5,
-                        'periodic': True,
-                        'average': 'off',
-                        'sparse': False
-                    })
-                    fusion.symprec = 1e-5
-
-                    # Compute features
-                    fusion.compute_uncertainties(force_recompute=False)
-                    fusion.compute_structural_similarity(force_recompute=False)
-                    fusion.compute_uncertainty_influence(force_recompute=False)
-
-                    # Get epsilon values
-                    searcher = EpsilonSearcher(fusion)
-                    target_ratios = [0, 0.20, 0.40, 0.60, 0.80]
-                    optimal_epsilons = searcher.optimize_epsilon_for_target_ratios(target_ratios)
-                    epsilon_values = {i: eps for i, eps in enumerate(optimal_epsilons.values())}
-
-                    # Generate JSON documents
-                    print(f"\nGenerating JSON documents using {opt_method}...")
-                    json_docs = fusion.generate_json_splits(
-                        epsilon_values=epsilon_values,
-                        output_dir=json_output_dir,
-                        test_size=0.15,
-                        val_size=0.15,
-                        random_state=seed,
-                        optimization_method=opt_method
-                    )
-
-                    print(f"\nSummary for {opt_method}:")
-                    for split, model_data in json_docs.items():
-                        print(f"{split.upper()} set:")
-                        for model, indices in model_data.items():
-                            print(f"  Model {model}: {len(indices)} structures")
-
-            duration = time.time() - start_time
-            print(f"\nTotal time for task '{task_name}' with lambda={lambda_value}: {duration:.2f} seconds")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", default="config.yml")
+    parser.add_argument("--checkpoint", default=DEFAULT_CHECKPOINT)
+    parser.add_argument("--data-path", default="./data")
+    parser.add_argument("--task", default="perovskites")
+    parser.add_argument("--cache-dir", default="./fusion_cache")
+    parser.add_argument("--output-dir", default="./FUSION_output")
+    parser.add_argument("--seed", type=int, default=None, help="Optional split consistency check")
+    parser.add_argument("--gamma", type=float, default=.1)
+    parser.add_argument("--lambda", dest="Lambda", type=float, default=0.)
+    parser.add_argument("--ratios", type=float, nargs="+", default=[0., .2, .4, .6, .8])
+    parser.add_argument("--force-recompute", action="store_true")
+    args = parser.parse_args()
+    fusion = FUSION(args.config, args.checkpoint, args.data_path, args.task,
+                    gamma=args.gamma, Lambda=args.Lambda, random_state=args.seed,
+                    cache_dir=args.cache_dir)
+    print("Checkpoint split sizes:", {k:len(v) for k, v in fusion.splits.items()})
+    fusion.generate_target_splits(args.ratios, args.output_dir, args.force_recompute)
 
 
 if __name__ == "__main__":
-    # main_with_predefined_splits()
     main()
