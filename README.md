@@ -127,7 +127,7 @@ json_docs = fusion.generate_json_splits(
     output_dir="./fusion_output",
     test_size=0.15,
     val_size=0.15,
-    random_state=42,
+    random_state=0,
     optimization_method='greedy'
 )
 ```
