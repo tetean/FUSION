@@ -4,8 +4,9 @@ Drop this file into the repository root.  With the new proxy checkpoint:
     python FUSION.py --data-path ./data
 
 The checkpoint owns the train/val/test manifest. Public IDs in splits and
-run(indices=...) are CIF IDs. Arrays and masks are in structure_ids order,
-which contains TRAINING IDs only. Validation and test are never pruned.
+run(indices=...) are CIF IDs. Arrays and masks use structure_ids order
+(train followed by val). Rank and prune this pool jointly, then keep each
+survivor in its original split. The test set is never scored or pruned.
 """
 import argparse
 import copy
@@ -157,7 +158,9 @@ class FUSION:
             self._require_same_split(predefined_splits)
         self._check_request(random_state, test_size, val_size)
 
-        self.structure_ids = self.splits["train"].copy()
+        # One ranking and one removal budget for the original train + val IDs.
+        # Keep the checkpoint manifest intact for restoring split membership.
+        self.structure_ids = self.splits["train"] + self.splits["val"]
         self._position = {i: pos for pos, i in enumerate(self.structure_ids)}
         self.structure_paths = []
         content = hashlib.sha256()
@@ -166,7 +169,7 @@ class FUSION:
             if not path.is_file():
                 path = root / f"JVASP-{i}.cif"
             if not path.is_file():
-                raise FileNotFoundError(f"Missing training CIF for ID {i} under {root}")
+                raise FileNotFoundError(f"Missing train/val CIF for ID {i} under {root}")
             self.structure_paths.append(str(path))
             content.update(hashlib.sha256(path.read_bytes()).digest())
 
@@ -183,7 +186,7 @@ class FUSION:
         self.pruning_mask = self.distance_matrix = None
         self.value_cache = {}
         self._unc_key = self._soap_key = self._score_key = None
-        self._base = _key("fusion-train-v3", self.task, self.splits, content.hexdigest(),
+        self._base = _key("fusion-train-val-v4", self.task, self.splits, content.hexdigest(),
                           self.checkpoint_sha256, config)
         self.cache_dir = self.cache_dir / self._base
         self.cache_dir.mkdir(exist_ok=True, parents=True)
@@ -248,7 +251,7 @@ class FUSION:
         self.value_cache.clear()
 
     def compute_uncertainties(self, force_recompute=False):
-        """Score only training structures. ALIGNN already returns alpha > 1."""
+        """Score the train + val pool. ALIGNN already returns alpha > 1."""
         from scipy.special import expit
         key = _key(self.Lambda)
         if not force_recompute and key == self._unc_key and self.uncertainties is not None:
@@ -262,7 +265,7 @@ class FUSION:
             batch_size = int(self.config["Models"].get("batch_size", 64))
             self.model.eval()
             with torch.no_grad():
-                for start in tqdm(range(0, n, batch_size), desc="Training uncertainty"):
+                for start in tqdm(range(0, n, batch_size), desc="Train + val uncertainty"):
                     inputs = [self._graph(p) for p in self.structure_paths[start:start+batch_size]]
                     pair = [dgl.batch(list(group)).to(self.device) for group in zip(*inputs)]
                     output = self.model(pair)
@@ -281,7 +284,7 @@ class FUSION:
         self.uncertainties, self._unc_key = values, key
 
     def compute_uncertainty_influence(self, force_recompute=False):
-        """Score in the train-only coordinate system used by EpsilonSearcher."""
+        """Compute scores for EpsilonSearcher in joint train + val row order."""
         if self.uncertainties is None or self._unc_key != _key(self.Lambda):
             self.compute_uncertainties(force_recompute)
         if self.soap_features is None or (self._soap_key is not None and
@@ -350,7 +353,7 @@ class FUSION:
         return self._soap_row(structure, SOAP(**params))
 
     def compute_structural_similarity(self, force_recompute=False):
-        """Build a sparse SOAP matrix in training order, without reading held-out CIFs."""
+        """Build a sparse SOAP matrix in train + val order without reading test CIFs."""
         from itertools import combinations_with_replacement
         from ase.io import read
         from dscribe.descriptors import SOAP
@@ -364,7 +367,7 @@ class FUSION:
         ids = tuple(self.structure_ids)
         paths = self.structure_paths
         if not ids or len(paths) != len(ids):
-            raise ValueError("Expected one CIF path per training structure.")
+            raise ValueError("Expected one CIF path per train/val structure.")
         if not force_recompute:
             cache = self._load_from_cache(self.soap_cache)
             if (isinstance(cache, dict) and cache.get("ids") == ids
@@ -380,17 +383,17 @@ class FUSION:
         params.pop("species", None)
         if params.get("average", "off") != "off":
             raise ValueError("Site-resolved SOAP requires average='off'.")
-        # Construct a single training vocabulary. Absent species contribute exactly
+        # Construct a shared train + val vocabulary. Absent species contribute exactly
         # zero. Compute only the channels present in each structure, then map the
         # element pairs to shared columns using DScribe's own channel offsets.
         species = set()
-        for path in tqdm(paths, desc="Training species"):
+        for path in tqdm(paths, desc="Train + val species"):
             species.update(read(str(path)).get_chemical_symbols())
         global_soap = SOAP(species=sorted(species), **params)
         width = global_soap.get_number_of_features()
         compressed = params.get("compression", {}).get("mode", "off") != "off"
         data, columns, indptr = [], [], [0]
-        for path in tqdm(paths, desc="Training SOAP"):
+        for path in tqdm(paths, desc="Train + val SOAP"):
             structure = read(str(path))
             if compressed:
                 # Compressed modes can mix elements. Use their native layout.
@@ -441,7 +444,7 @@ class FUSION:
             yield start, distances
 
     def compute_weighting_factors(self):
-        """Evaluate the original Euclidean nearest-neighbor rule on training rows."""
+        """Find Euclidean nearest neighbors across the train + val pool."""
         n = self.soap_features.shape[0]
         if n == 1:
             return np.exp(-self.gamma * np.array([0.1]))
@@ -453,7 +456,7 @@ class FUSION:
         return np.exp(-self.gamma * nearest)
 
     def _precompute_structural_relationships(self):
-        """Only the dynamic optimizers need the full training distance matrix."""
+        """Only the dynamic optimizers need the full pool distance matrix."""
         n = self.soap_features.shape[0]
         k = min(n, max(2, min(10, n - 1)))
         self.distance_matrix = np.empty((n, n), dtype=np.float64)
@@ -780,11 +783,11 @@ class FUSION:
         a = np.asarray(indices)
         if (a.ndim != 1 or a.dtype.kind not in "iu" or not len(a)
                 or np.any(a < 0) or np.any(a >= n) or len(np.unique(a)) != len(a)):
-            raise ValueError("Expected unique, in-range training row positions")
+            raise ValueError("Expected unique, in-range train/val row positions")
         return a.astype(np.intp, copy=False)
 
     def optimize_pruning_mask(self, indices=None, *, max_remove=None):
-        """Greedy over training ROW POSITIONS. Read and write through the same map."""
+        """Greedy over train + val row positions. Read and write through the same map."""
         scores = self.influence_scores
         pos = self._positions(indices, len(scores))
         # Resolve ties by row position, independently of the supplied order.
@@ -808,8 +811,7 @@ class FUSION:
             raise ValueError("epsilon must be finite and nonnegative")
         if method == "greedy":
             return self.optimize_pruning_mask(pos, **kwargs)
-        # Use a local view for every dynamic method. A test/validation ID has
-        # no position in the training arrays and cannot enter the candidate pool.
+        # Map a requested subset back to the joint pool. Test IDs have no position.
         view = self
         if positions is not None:
             view = copy.copy(self)
@@ -837,13 +839,13 @@ class FUSION:
 
     def run(self, optimization_method="fusion_dynamic_greedy", force_recompute=False,
             indices=None, **kwargs):
-        """Optional indices are CIF IDs from the training split, in arbitrary order."""
+        """Optional indices are train/val CIF IDs in arbitrary order."""
         positions = None
         if indices is not None:
             try:
                 positions = [self._position[_int_id(i)] for i in indices]
             except KeyError as exc:
-                raise ValueError(f"CIF ID {exc.args[0]} is outside the training set") from exc
+                raise ValueError(f"CIF ID {exc.args[0]} is outside the train + val pool") from exc
             positions = self._positions(positions, len(self.structure_ids))
         self.compute_uncertainties(force_recompute)
         self.compute_structural_similarity(force_recompute)
@@ -883,21 +885,28 @@ class FUSION:
             if removal_caps is not None:
                 options["max_remove"] = removal_caps[key]
             result = self.run(optimization_method=method, **options)
-            kept = [i for i, remove in zip(self.structure_ids, result["pruning_mask"]) if not remove]
-            if not kept:
-                raise ValueError(f"Threshold {value} would leave no training data")
-            docs["train"][key] = kept
-            for name in ("val", "test"):
-                docs[name][key] = self.splits[name].copy()
-            ratios[key] = (before - len(kept)) / before
+            mask = np.asarray(result["pruning_mask"])
+            if mask.shape != (before,) or mask.dtype.kind != "b":
+                raise ValueError("Expected one Boolean removal flag per train/val CIF")
+            # Restore membership and order by CIF ID without re-splitting or
+            # imposing separate per-split quotas.
+            for name in ("train", "val"):
+                kept = [i for i in self.splits[name] if not mask[self._position[i]]]
+                if not kept:
+                    raise ValueError(f"Threshold {value} would empty the {name} split")
+                docs[name][key] = kept
+            docs["test"][key] = self.splits["test"].copy()
+            ratios[key] = int(mask.sum()) / before
             model_data[key] = {"epsilon": self.epsilon, "pruning_ratio": ratios[key]}
-            print(f"Model {key}: train={len(kept)}/{before} removed={ratios[key]:.3%}")
+            print(f"Model {key}: train={len(docs['train'][key])} val={len(docs['val'][key])} "
+                  f"test={len(docs['test'][key])} removed={ratios[key]:.3%}")
         folder = Path(output_dir) / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         folder.mkdir(parents=True, exist_ok=False)
         meta = dict(task=self.task, optimization_method=method, total_models=len(ratios),
                     gamma=self.gamma, generated_at=datetime.now().isoformat(timespec="seconds"),
                     checkpoint_sha256=self.checkpoint_sha256, split_config=self.split_config,
-                    id_type="CIF", pruning_denominator="unpruned_train", **{"lambda": self.Lambda})
+                    id_type="CIF", pruning_pool=["train", "val"], pruning_pool_size=before,
+                    pruning_denominator="unpruned_train_val", **{"lambda": self.Lambda})
         mapping = {"metadata": meta, "model_data": model_data}
         for name, payload in {**docs, "pruning_ratios": ratios,
                               "epsilon_ratio_mapping": mapping}.items():
@@ -909,7 +918,7 @@ class FUSION:
 
     def generate_target_splits(self, ratios=(0., .2, .4, .6, .8),
                                output_dir="./fusion_output", force_recompute=False):
-        """Exact greedy target counts, rounded down. Resolve equal-score ties by position."""
+        """Remove floor(ratio * (n_train + n_val)) IDs. Break ties by pool position."""
         ratios = list(ratios)
         if not ratios or ratios[0] != 0 or any(not 0 <= r < 1 for r in ratios):
             raise ValueError("Start with the unpruned ratio 0, then use fractions below 1")
